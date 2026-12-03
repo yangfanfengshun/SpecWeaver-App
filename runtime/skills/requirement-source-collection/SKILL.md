@@ -19,8 +19,9 @@ description: 从需求任务读取元信息、正文、独立评论、子任务�
 2. 调用 `requirement_read_todo(url)`；工具必须同时缓存正文和全部评论中的普通图片。
 3. 工具把正文、全部评论、引用、子任务标题、附件索引和外部链接写到
    `~/.specweaver/cache/tower/<任务ID>/tower-raw.md`，把脚本继续编排所需字段写到
-   同目录 `tower-metadata.json`，把普通图片写到 `images/`；可读原文不嵌入 Base64
-   元数据，视频、压缩包和其他文件不自动下载。
+   同目录 `tower-metadata.json`，把普通图片写到 `images/`。`md`、`txt` 下载到
+   `documents/`，正文写入 `tower-raw.md` 对应位置；`xlsx`、`docx` 也下载到
+   `documents/`，原文里只记本地路径。视频、压缩包和其他文件不在读取时下载。
 4. 明确 `Bug` Tag，或分类名是 `BUG管理`，返回 `task_type: bug`；其他情况返回
    `task_type: requirement`。不得按标题、分组或其他分类猜。
 5. 工具结果只保留缓存路径、数量、来源摘要、读取状态和未解决事项，不把全文复制进

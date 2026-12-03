@@ -39,6 +39,7 @@
 | `partial` | 用户取消，或尚未选择处理方式 | 是；取消后停止 | 取消或等待 | 无 | 无 | 不自动重试、跳过或分析 |
 | `api_selection_required` | 已写入 `api-list.md`，尚未确认详情范围 | 是 | 从名单指定 `api_ids` | 再次调用写入形式的 `requirement_collect` | 在对应 `apidoc` 项写入非空 `api_ids`，设 `replace_existing: true` | 不自行挑选接口；不把名单当成字段契约；不转入分析 |
 | `api_selection_required` | 用户明确不需要 API 详情 | 否，选择已明确 | 跳过 API 文档 | 再次调用写入形式的 `requirement_collect` | 从 `apidoc` 采用数组移除，追加带 `source`、URL、原因的 `skipped_sources`，设 `replace_existing: true` | 不带着空名单转入分析 |
+| `success` | 返回的 `unparsed_documents` 非空，且还没问过要不要打开 | 是 | 打开查看，或明确不看 | 用户要看时打开返回的本地路径；然后按下面两行「只收集」或「转入分析」继续 | 不改收集状态，不重新收集 | 不把这一问当成收集失败；不二次询问是否分析 |
 | `success` | 用户此前明确要求只收集或暂不分析 | 否，随后停止 | 无 | 无 | 保留来源与清单 | 不调用 `spec-requirement-analysis` |
 | `success` | 用户未要求只收集 | 否 | 无 | 读取 `~/.specweaver/skills/requirement-analysis/SKILL.md`，从已收集目录生成 `requirement.md` | 无；不再调用收集 | 不二次询问是否分析；不修改来源文件 |
 

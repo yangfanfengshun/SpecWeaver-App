@@ -31,13 +31,17 @@ Skill 和完整收集决策表为准。
 ~/.specweaver/cache/tower/<任务ID>/
 ├── tower-raw.md
 ├── tower-metadata.json
-└── images/
-    └── tower-image-NNN.<ext>
+├── images/
+│   └── tower-image-NNN.<ext>
+└── documents/                 # 有 md、txt、xlsx、docx 时才有
+    └── tower-document-NNN.<ext>
 ```
 
-工具结果只包含任务类型、缓存路径、评论/附件/子任务数量、外部来源和未解决事项。
+工具结果只包含任务类型、缓存路径、评论/附件/子任务数量、外部来源、未解析文档路径和未解决事项。
 
-- 工具必须在同一次读取中缓存正文和全部评论里的普通图片；视频、压缩包和其他文件只保留附件索引。
+- 工具必须在同一次读取中缓存正文和全部评论里的普通图片。
+- `md`、`txt` 的正文写入缓存原文；`xlsx`、`docx` 只在原文记录本地路径。
+- 视频、压缩包和其他文件不在读取时下载，只保留附件索引。
 - `tower-metadata.json` 记录图片来源、出现位置、本地路径、哈希和失败状态。
 - 工具结果返回 `image_paths` 和图片缓存统计，不把全文或图片二进制返回对话。
 - 需要分析 Tower 内容时，由 Agent 读取结果中的 `cache_file`。
@@ -143,6 +147,9 @@ API 文档写在 `api/`：名单是 `api-list.md`，详情仍是 `<API-ID>-<接�
 
 - 输出目录；
 - Tower、附件、设计稿和 API 数量；
-- 验证状态、失败和待确认项。
+- 验证状态、失败和待确认项；
+- `unparsed_documents`：已下载但没有把正文写入原文的 `xlsx`、`docx`。
 
 随后按决策表决定暂停、重试、停止或转入分析，不在本节另建状态分支。
+收集结果是 `success` 且 `unparsed_documents` 非空时，先问用户要不要打开看看；
+要看就打开返回的本地路径，不看就按决策表继续。这一问不算收集失败，也不代替「要不要分析」。

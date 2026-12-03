@@ -84,7 +84,9 @@ Tower: <Tower 链接或“无”>
 
 1. 必须有唯一关联 Tower 链接；不能唯一确认时询问，不能凭任务名称猜链接。
 2. 在当前仓库执行本 Skill 旁的脚本，标准输出就是评论正文，原样交给
-   `requirement_add_comment(url, content, dry_run=false)`，不要改写、不要手拼：
+   `requirement_add_comment(url, content, dry_run=false)`，不要改写、不要手拼。
+   不传 `files`。只有用户这次点名了要补上的本地文档，才把这些绝对路径放进
+   `files`。只接受 md、txt、xlsx、docx，不要自己扫仓库。
 
 ```bash
 python3 <本Skill目录>/scripts/tower_commit_comment.py

@@ -10,7 +10,7 @@
           "ordered": [
             "async def read_todo",
             "image_cache = await cache_tower_images(data, url)",
-            "cache_file = write_tower_raw(data, url, image_cache)"
+            "cache_file = write_tower_raw(data, url, image_cache, document_cache)"
           ]
         },
         {
@@ -177,6 +177,66 @@
           "all_of": [
             "不调用需求、设计稿、API 文档 MCP 或 `requirement_collect` 重新收集",
             "只生成或更新 `requirement.md`"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "tower-read-caches-documents",
+      "meaning": "读取 Tower 时下载 md、txt、xlsx、docx。md 和 txt 的正文写入缓存原文，xlsx 和 docx 只记录本地路径。",
+      "surfaces": [
+        {
+          "path": "runtime/mcp/requirement/providers/tower/client.py",
+          "ordered": [
+            "image_cache = await cache_tower_images(data, url)",
+            "document_cache = await cache_tower_documents(data, url)",
+            "cache_file = write_tower_raw(data, url, image_cache, document_cache)"
+          ]
+        },
+        {
+          "path": "runtime/skills/requirement-collection/SKILL.md",
+          "all_of": [
+            "md`、`txt` 的正文写入缓存原文",
+            "xlsx`、`docx` 只在原文记录本地路径"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "collection-asks-to-open-unparsed-documents",
+      "meaning": "完整收集成功后，若有未解析的 xlsx 或 docx，先问要不要打开，再决定是否分析。这一问不是收集失败。",
+      "surfaces": [
+        {
+          "path": "runtime/mcp/requirement/core.py",
+          "all_of": [
+            "\"unparsed_documents\": _unparsed_documents(data)"
+          ]
+        },
+        {
+          "path": "runtime/skills/requirement-collection/references/collection-decision-table.md",
+          "all_of": [
+            "返回的 `unparsed_documents` 非空，且还没问过要不要打开",
+            "不把这一问当成收集失败"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "comment-files-only-when-named",
+      "meaning": "评论可以附上用户点名的 md、txt、xlsx、docx。预览不上传。同步提交默认不带文件。",
+      "surfaces": [
+        {
+          "path": "runtime/mcp/requirement/providers/tower/client.py",
+          "all_of": [
+            "预览不上传",
+            "只接受 md、txt、xlsx、docx"
+          ]
+        },
+        {
+          "path": "runtime/skills/git-commit/SKILL.md",
+          "all_of": [
+            "不传 `files`",
+            "只接受 md、txt、xlsx、docx，不要自己扫仓库"
           ]
         }
       ]

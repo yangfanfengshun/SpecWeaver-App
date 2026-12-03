@@ -80,12 +80,13 @@ async def requirement_add_comment(
     url: str,
     content: str,
     dry_run: bool = True,
+    files: list[str] | None = None,
 ) -> dict[str, Any]:
-    """向需求任务发布 Markdown 评论；默认只预览，dry_run=false 才真正发布。"""
+    """向需求任务发布 Markdown 评论，可选附上 md、txt、xlsx、docx。默认只预览。"""
     provider = _provider(url)
     if provider is None:
         return _no_provider(url)
-    return await provider.add_comment(url, content, dry_run)
+    return await provider.add_comment(url, content, dry_run, files)
 
 
 @mcp.tool()

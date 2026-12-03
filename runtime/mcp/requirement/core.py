@@ -148,6 +148,16 @@ async def download_task_attachments(
                 "message": skipped_urls[source_url],
             })
             continue
+        if attachment.get("skip_project_download"):
+            skipped.append({
+                "source_index": source_index,
+                "source_url": source_url,
+                "name": attachment.get("name") or "未提供",
+                "kind": attachment.get("kind"),
+                "status": "skipped",
+                "message": "文档已写入任务缓存，不重复下载到项目附件",
+            })
+            continue
         known_size = parse_size_bytes(str(attachment.get("size") or ""))
         if (
             (
@@ -308,6 +318,22 @@ def collect_outcome_status(statuses: set[str], *, missing: bool) -> str:
     if problems == {API_SELECTION_REQUIRED}:
         return API_SELECTION_REQUIRED
     return "partial"
+
+
+def _unparsed_documents(data: dict[str, Any]) -> list[dict[str, str]]:
+    cache = data.get("document_cache") or {}
+    documents = []
+    for item in cache.get("files") or []:
+        if (
+            item.get("role") == "document_file"
+            and item.get("status") == "success"
+            and item.get("path")
+        ):
+            documents.append({
+                "name": item.get("name") or "未提供",
+                "path": item["path"],
+            })
+    return documents
 
 
 def collect_next_action(status: str) -> str:
@@ -668,6 +694,7 @@ async def collect(
         "manifest_file": str(manifest_file),
         "requirement_raw_file": str(project_raw),
         "attachment_count": attachments.get("saved_count", 0),
+        "unparsed_documents": _unparsed_documents(data),
         **counts,
         "unresolved": unresolved,
         "next_action": collect_next_action(status),

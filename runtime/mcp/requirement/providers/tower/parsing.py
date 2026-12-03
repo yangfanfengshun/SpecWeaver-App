@@ -7,10 +7,11 @@
 
 from __future__ import annotations
 
+import json
 import mimetypes
 import re
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse, urlunparse
 
 from bs4 import BeautifulSoup
 from markdownify import markdownify as html_to_markdown
@@ -31,6 +32,9 @@ MEMBER_LIST_STATUS = {
     "completed": "已完成",
     "all": "未提供",
 }
+DOCUMENT_TEXT_SUFFIXES = {".md", ".txt"}
+DOCUMENT_FILE_SUFFIXES = {".xlsx", ".docx"}
+DOCUMENT_KINDS = {"document_text", "document_file"}
 
 markdown_to_html = mistune.create_markdown(
     escape=True,
@@ -79,7 +83,98 @@ def attachment_kind(name: str, source_url: str) -> tuple[str, str]:
         "application/gzip",
     }:
         return "archive", media_type
+    document_kind = _document_kind(name) or _document_kind(
+        unquote(Path(urlparse(source_url).path).name)
+    )
+    if document_kind:
+        return document_kind, media_type
     return "file", media_type
+
+
+def _document_kind(name: str) -> str:
+    suffix = Path(name).suffix.lower()
+    if suffix in DOCUMENT_TEXT_SUFFIXES:
+        return "document_text"
+    if suffix in DOCUMENT_FILE_SUFFIXES:
+        return "document_file"
+    return ""
+
+
+def canonical_attachment_url(href: str) -> str:
+    parsed = urlparse(href)
+    return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
+
+
+def filename_from_href(href: str) -> str:
+    values = parse_qs(urlparse(href).query).get("filename") or []
+    if values and values[0].strip():
+        return unquote(values[0].strip())
+    return unquote(Path(urlparse(href).path).name)
+
+
+def describe_attachment(name: str, href: str, size: str = "未提供") -> dict:
+    source_url = canonical_attachment_url(href)
+    resolved_name = name.strip() or filename_from_href(href) or "未提供"
+    kind, media_type = attachment_kind(resolved_name, source_url)
+    item = {
+        "source_url": source_url,
+        "name": resolved_name,
+        "kind": kind,
+        "media_type": media_type,
+        "size": size or "未提供",
+    }
+    if kind in DOCUMENT_KINDS:
+        item["skip_project_download"] = True
+    return item
+
+
+def parse_listed_attachments(container) -> list[dict]:
+    """评论或任务附件列表。正文里的内联链接不走这里。"""
+    if container is None:
+        return []
+    attachments = []
+    seen: set[str] = set()
+    for node in container.select(".attachment"):
+        link = node.select_one("a.link-download[href]") or node.select_one("a[href]")
+        if link is None:
+            continue
+        href = urljoin(TOWER_BASE, str(link.get("href") or "").strip())
+        if not is_tower_attachment_url(href):
+            continue
+        source_url = canonical_attachment_url(href)
+        if source_url in seen:
+            continue
+        seen.add(source_url)
+        name_node = node.select_one(".attachment-name")
+        name = ""
+        if name_node is not None:
+            name = str(name_node.get("title") or "").strip() or text_of(name_node)
+        attachments.append(describe_attachment(
+            name or filename_from_href(href),
+            href,
+            str(node.get("data-size") or "未提供"),
+        ))
+    return attachments
+
+
+def parse_upload_url(soup: BeautifulSoup) -> str:
+    for editor in soup.select("tr-editor[config]"):
+        raw = str(editor.get("config") or "").strip()
+        if not raw:
+            continue
+        try:
+            config = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        upload_url = str((config.get("ossUpload") or {}).get("uploadUrl") or "").strip()
+        if upload_url:
+            return urljoin(TOWER_BASE, upload_url)
+    node = soup.select_one("tr-todo-attachments[upload-url]")
+    if node is not None:
+        upload_url = str(node.get("upload-url") or "").strip()
+        if upload_url:
+            return urljoin(TOWER_BASE, upload_url)
+    return ""
 
 
 def parse_ordered_content(element) -> dict:
@@ -104,18 +199,16 @@ def parse_ordered_content(element) -> dict:
             name = (
                 str(item.get("download") or "").strip()
                 or label
-                or Path(urlparse(href).path).name
+                or filename_from_href(href)
                 or "未提供"
             )
-            kind, media_type = attachment_kind(name, href)
-            attachments.append({
-                "position": len(attachments) + 1,
-                "source_url": href,
-                "name": name,
-                "kind": kind,
-                "media_type": media_type,
-                "size": str(item.get("data-size") or "未提供"),
-            })
+            attachment = describe_attachment(
+                name,
+                href,
+                str(item.get("data-size") or "未提供"),
+            )
+            attachment["position"] = len(attachments) + 1
+            attachments.append(attachment)
             nested_images = item.find_all("img")
             handled_images.update(id(image) for image in nested_images)
             continue
@@ -134,16 +227,13 @@ def parse_ordered_content(element) -> dict:
             "alt": alt,
         })
         if id(image) not in handled_images and is_tower_attachment_url(src):
-            name = alt or Path(urlparse(src).path).name or "未提供"
-            kind, media_type = attachment_kind(name, src)
-            attachments.append({
-                "position": len(attachments) + 1,
-                "source_url": src,
-                "name": name,
-                "kind": kind,
-                "media_type": media_type,
-                "size": str(image.get("data-size") or "未提供"),
-            })
+            attachment = describe_attachment(
+                alt or filename_from_href(src) or "未提供",
+                src,
+                str(image.get("data-size") or "未提供"),
+            )
+            attachment["position"] = len(attachments) + 1
+            attachments.append(attachment)
     markdown = html_to_markdown(
         str(soup),
         heading_style="ATX",
@@ -300,6 +390,7 @@ def parse_comment_meta(soup: BeautifulSoup) -> dict[str, str]:
         "todo_guid": todo_guid,
         "csrf_token": csrf.get("content", "") if csrf else "",
         "action": action,
+        "upload_url": parse_upload_url(soup),
     }
 
 
@@ -341,7 +432,15 @@ def parse_comments(soup: BeautifulSoup) -> list[dict]:
                 quotes.append(quote_text)
             quote.decompose()
         ordered_content = parse_ordered_content(body)
-        if not ordered_content["text"] and not quotes:
+        merge_attachments(
+            ordered_content["attachments"],
+            parse_listed_attachments(wrapper.select_one("tr-attachments-list")),
+        )
+        if (
+            not ordered_content["text"]
+            and not quotes
+            and not ordered_content["attachments"]
+        ):
             continue
         author = text_of(wrapper.select_one("a.author"))
         comment_id = ""
@@ -418,6 +517,15 @@ def build_attachment_occurrences(data: dict) -> list[dict]:
     return occurrences
 
 
+def merge_attachments(target: list[dict], extra: list[dict]) -> None:
+    seen = {item["source_url"] for item in target}
+    for item in extra:
+        if item["source_url"] in seen:
+            continue
+        seen.add(item["source_url"])
+        target.append({**item, "position": len(target) + 1})
+
+
 def unique_attachments(occurrences: list[dict]) -> list[dict]:
     items = []
     seen: set[str] = set()
@@ -426,10 +534,14 @@ def unique_attachments(occurrences: list[dict]) -> list[dict]:
         if source_url in seen:
             continue
         seen.add(source_url)
-        items.append({
+        item = {
             key: occurrence[key]
             for key in ("source_url", "name", "kind", "media_type", "size")
-        })
+            if key in occurrence
+        }
+        if occurrence.get("skip_project_download"):
+            item["skip_project_download"] = True
+        items.append(item)
     return items
 
 
@@ -596,6 +708,10 @@ def parse_todo(soup: BeautifulSoup, url: str) -> dict:
     data["description"] = ordered_description["text"]
     data["description_images"] = ordered_description["images"]
     data["description_attachments"] = ordered_description["attachments"]
+    merge_attachments(
+        data["description_attachments"],
+        parse_listed_attachments(soup.select_one("tr-todo-attachments")),
+    )
     data["description_links"] = ordered_description["links"]
     data["parents"] = [
         {"title": text_of(item), "url": urljoin(TOWER_BASE, item.get("href", ""))}
@@ -616,6 +732,23 @@ def parse_todo(soup: BeautifulSoup, url: str) -> dict:
     # collect_external_links，「按能力分类」由调用方拿 capability.classify_links
     # 完成（见 client.load_todo_data）。
     return data
+
+
+def append_document_lines(lines: list[str], documents: list[dict]) -> None:
+    if not documents:
+        return
+    lines.extend(["", "#### 文档"])
+    for document in documents:
+        name = document.get("name") or "未提供"
+        if document.get("status") == "success" and document.get("role") == "document_text":
+            lines.extend(["", f"##### {name}", "", document.get("text") or ""])
+            if document.get("path"):
+                lines.extend(["", f"- 本地路径：{document['path']}"])
+            continue
+        if document.get("status") == "success" and document.get("path"):
+            lines.extend(["", f"- {name}：{document['path']}"])
+            continue
+        lines.extend(["", f"- {name}：未下载"])
 
 
 def format_todo(data: dict) -> str:
@@ -647,6 +780,7 @@ def format_todo(data: dict) -> str:
     else:
         lines.append("- 未提供")
     lines.extend(["", "## 正文", "", data.get("description") or "未提供"])
+    append_document_lines(lines, data.get("description_documents") or [])
     lines.extend(["", f"## 子任务 ({len(data['sub_todos'])})"])
     if data["sub_todos"]:
         lines.extend(f"- {item['title']}: {item['url']}" for item in data["sub_todos"])
@@ -673,6 +807,7 @@ def format_todo(data: dict) -> str:
             "",
             comment.get("text") or "未提供",
         ])
+        append_document_lines(lines, comment.get("documents") or [])
     lines.extend([
         "",
         "## 读取完整性",
@@ -697,6 +832,8 @@ def format_todo(data: dict) -> str:
             f"- 大小：{item.get('size') or '未提供'}",
             f"- 来源：{item['source_url']}",
         ])
+        if item.get("local_path"):
+            lines.append(f"- 本地路径：{item['local_path']}")
     sources = data.get("external_sources", {})
     source_count = sum(len(items) for items in sources.values())
     lines.extend(["", f"## 外部来源线索 ({source_count})"])

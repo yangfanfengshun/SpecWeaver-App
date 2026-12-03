@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 import hashlib
+import json
 from pathlib import Path
 import re
 from typing import Any
@@ -27,6 +28,7 @@ from common import (
     DOWNLOAD_CONCURRENCY,
     IMAGE_EXTENSIONS,
     UnsafePathError,
+    ensure_no_symlink_components,
     http_error_result,
     manual_cookie_hint,
     prepare_output_dir,
@@ -37,6 +39,7 @@ from session import fingerprint, with_session
 from requirement.providers.tower.cache import (
     read_cached_tower_data,
     tower_cache_key,
+    tower_document_cache_dir,
     tower_image_cache_dir,
     tower_read_summary,
     write_cached_image,
@@ -44,6 +47,7 @@ from requirement.providers.tower.cache import (
 )
 from requirement.providers.tower.parsing import (
     TOWER_BASE,
+    DOCUMENT_KINDS,
     MEMBER_LIST_STATUS,
     collect_external_links,
     parse_comment_context,
@@ -227,10 +231,126 @@ def is_login_page(response: httpx.Response) -> bool:
     return is_login_response(response)
 
 
+COMMENT_FILE_SUFFIXES = {".md", ".txt", ".xlsx", ".docx"}
+COMMENT_FILE_BYTES = 20 * 1024 * 1024
+COMMENT_FILE_TYPES = {
+    ".md": "text/markdown",
+    ".txt": "text/plain",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
+
+
+def validate_comment_files(files: list[str] | None) -> tuple[list[Path], str | None]:
+    if not files:
+        return [], None
+    if isinstance(files, str) or not isinstance(files, list):
+        return [], "files 必须是本地文档路径列表"
+    paths = []
+    for raw in files:
+        if not isinstance(raw, str) or not raw.strip():
+            return [], "files 里的每一项都必须是文档路径"
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            return [], f"文档路径必须是绝对路径: {raw}"
+        try:
+            ensure_no_symlink_components(path)
+        except UnsafePathError as error:
+            return [], str(error)
+        if not path.is_file():
+            return [], f"找不到文档: {path}"
+        if path.suffix.lower() not in COMMENT_FILE_SUFFIXES:
+            return [], f"只接受 md、txt、xlsx、docx: {path.name}"
+        if path.stat().st_size > COMMENT_FILE_BYTES:
+            return [], f"文档超过 20MB: {path.name}"
+        paths.append(path)
+    return paths, None
+
+
+def _trusted_tower_https(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and (
+        host == "tower.im" or host.endswith(".tower.im")
+    )
+
+
+async def upload_comment_file(
+    meta: dict[str, str],
+    path: Path,
+    referer: str,
+) -> str:
+    upload_url = meta.get("upload_url") or ""
+    if not upload_url or not _trusted_tower_https(upload_url):
+        raise RuntimeError("Tower 页面缺少附件上传地址")
+    body = path.read_bytes()
+    client = await get_client()
+    policy = await client.post(
+        upload_url,
+        data={
+            "name": path.name,
+            "size": str(len(body)),
+            "js_id": uuid4().hex[:12],
+            "tree_path": "",
+            "conn_guid": str(uuid4()),
+            "authenticity_token": meta["csrf_token"],
+        },
+        headers={
+            **HEADERS,
+            "X-CSRF-Token": meta["csrf_token"],
+            "X-Requested-With": "XMLHttpRequest",
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "Referer": referer,
+            "Origin": TOWER_BASE,
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        },
+        follow_redirects=False,
+    )
+    if policy.status_code in {401, 403} or is_login_page(policy):
+        raise TowerSessionError("auth_expired", "Tower 登录态或 CSRF 校验已失效")
+    if not 200 <= policy.status_code < 300:
+        raise RuntimeError(f"Tower 附件上传准备失败: HTTP {policy.status_code}")
+    try:
+        payload = policy.json()
+    except json.JSONDecodeError as error:
+        raise RuntimeError("Tower 附件上传准备没有返回 JSON") from error
+    oss_url = str(payload.get("url") or "")
+    if not _trusted_tower_https(oss_url):
+        raise RuntimeError("Tower 附件上传地址不受信任")
+    form = {
+        "key": payload.get("key") or "",
+        "OSSAccessKeyId": payload.get("OSSAccessKeyId") or "",
+        "policy": payload.get("policy") or "",
+        "Signature": payload.get("Signature") or "",
+        "callback": payload.get("callback") or "",
+    }
+    async with httpx.AsyncClient(timeout=30, follow_redirects=False) as oss:
+        uploaded = await oss.post(
+            oss_url,
+            data=form,
+            files={"file": (
+                path.name,
+                body,
+                COMMENT_FILE_TYPES[path.suffix.lower()],
+            )},
+        )
+    if not 200 <= uploaded.status_code < 300:
+        raise RuntimeError(f"Tower 附件上传失败: HTTP {uploaded.status_code}")
+    try:
+        result = uploaded.json()
+    except json.JSONDecodeError as error:
+        raise RuntimeError("Tower 附件上传没有返回 JSON") from error
+    guid = str(result.get("attach") or "")
+    if not result.get("success") or not guid:
+        raise RuntimeError(f"Tower 附件上传失败: {path.name}")
+    return guid
+
+
 async def post_comment(
     meta: dict[str, str],
     comment_html: str,
     referer: str,
+    attach_guids: str = "",
 ) -> httpx.Response:
     action = meta["action"] or (
         f"/projects/{meta['project_guid']}/todos/{meta['todo_guid']}/comments?is_html=1"
@@ -241,7 +361,7 @@ async def post_comment(
             "conn_guid": str(uuid4()),
             "utf8": "✓",
             "comment[content]": comment_html,
-            "attach_guids": "",
+            "attach_guids": attach_guids,
         },
         headers={
             **HEADERS,
@@ -276,7 +396,11 @@ async def fetch_comment_context(url: str) -> tuple[dict[str, str], str]:
     return await asyncio.to_thread(parse_comment_context, response.text)
 
 
-async def submit_comment(url: str, comment_html: str) -> httpx.Response:
+async def submit_comment(
+    url: str,
+    comment_html: str,
+    files: list[Path] | None = None,
+) -> httpx.Response:
     """发布评论，Cookie 过期时自动续期后重试一次。
 
     重试必须连「抓页面取 CSRF」一起重来：csrf_token 与 Cookie 同属一个会话，
@@ -285,7 +409,10 @@ async def submit_comment(url: str, comment_html: str) -> httpx.Response:
 
     async def operation(_token: str) -> httpx.Response:
         meta, _title = await fetch_comment_context(url)
-        return await post_comment(meta, comment_html, url)
+        guids = []
+        for path in files or []:
+            guids.append(await upload_comment_file(meta, path, url))
+        return await post_comment(meta, comment_html, url, ",".join(guids))
 
     def raise_still_expired(error: BaseException | None) -> None:
         raise TowerSessionError(
@@ -626,6 +753,179 @@ async def cache_tower_images(data: dict, url: str) -> dict:
     )
 
 
+def _document_views(data: dict, source_results: dict[str, dict]) -> None:
+    def view(occurrence: dict) -> dict:
+        result = source_results.get(occurrence["source_url"], {})
+        occurrence["local_path"] = result.get("path") or ""
+        return {
+            "name": occurrence.get("name") or "未提供",
+            "role": occurrence.get("kind") or "",
+            "path": result.get("path") or "",
+            "text": result.get("text") or "",
+            "status": result.get("status") or "not_downloaded",
+            "error": result.get("error") or "",
+        }
+
+    occurrences = data.get("attachment_occurrences", [])
+    data["description_documents"] = [
+        view(item)
+        for item in occurrences
+        if item.get("scope") == "description" and item.get("kind") in DOCUMENT_KINDS
+    ]
+    for index, comment in enumerate(data.get("comments", []), 1):
+        comment["documents"] = [
+            view(item)
+            for item in occurrences
+            if (
+                item.get("scope") == "comment"
+                and item.get("scope_index") == index
+                and item.get("kind") in DOCUMENT_KINDS
+            )
+        ]
+
+
+async def cache_tower_documents(data: dict, url: str) -> dict:
+    documents = [
+        attachment
+        for attachment in data.get("attachments", [])
+        if attachment.get("kind") in DOCUMENT_KINDS
+    ]
+    if not documents:
+        _document_views(data, {})
+        return {
+            "status": "success",
+            "output_dir": "",
+            "source_count": 0,
+            "saved_count": 0,
+            "files": [],
+            "failures": [],
+        }
+    target_dir = prepare_output_dir(str(tower_document_cache_dir(data, url)))
+    target_dir.parent.chmod(0o700)
+    target_dir.chmod(0o700)
+    failures = []
+    downloaded = []
+    hashes: dict[str, dict] = {}
+    saved_names: set[str] = set()
+    source_results: dict[str, dict] = {}
+
+    def record_failure(source_index: int, attachment: dict, status: str, error: str) -> None:
+        item = {
+            "source_index": source_index,
+            "source_url": attachment["source_url"],
+            "name": attachment.get("name") or "未提供",
+            "role": attachment.get("kind") or "",
+            "status": status,
+            "error": error,
+        }
+        failures.append(item)
+        source_results[attachment["source_url"]] = item
+
+    semaphore = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
+    responses = await asyncio.gather(
+        *(
+            _fetch_tower_attachment(semaphore, str(attachment["source_url"]))
+            for attachment in documents
+        ),
+        return_exceptions=True,
+    )
+    for source_index, (attachment, result) in enumerate(zip(documents, responses), 1):
+        source_url = str(attachment["source_url"])
+        if isinstance(result, BaseException):
+            status, message = _classify_tower_download_error(result)
+            record_failure(source_index, attachment, status, message)
+            continue
+        response = result
+        try:
+            if is_login_page(response):
+                record_failure(source_index, attachment, "auth_expired", "Tower Cookie 已过期")
+                continue
+            if len(response.content) > COMMENT_FILE_BYTES:
+                record_failure(source_index, attachment, "download_error", "文档超过 20MB，未下载")
+                continue
+            suffix = Path(str(attachment.get("name") or "")).suffix.lower()
+            if suffix not in COMMENT_FILE_SUFFIXES:
+                record_failure(source_index, attachment, "download_error", "不是可缓存的文档类型")
+                continue
+            text = ""
+            if attachment.get("kind") == "document_text":
+                try:
+                    text = response.content.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    record_failure(
+                        source_index,
+                        attachment,
+                        "download_error",
+                        "文档不是 UTF-8 文本",
+                    )
+                    continue
+            content_hash = hashlib.sha256(response.content).hexdigest()
+            if content_hash in hashes:
+                original = hashes[content_hash]
+                item = {
+                    "source_index": source_index,
+                    "source_url": source_url,
+                    "name": attachment.get("name") or "未提供",
+                    "role": attachment.get("kind") or "",
+                    "status": "success",
+                    "file_name": original["file_name"],
+                    "path": original["path"],
+                    "text": text,
+                    "sha256": content_hash,
+                    "duplicate": True,
+                }
+                downloaded.append(item)
+                source_results[source_url] = item
+                continue
+            file_name = f"tower-document-{len(hashes) + 1:03d}{suffix}"
+            file_path = target_dir / file_name
+            write_cached_image(file_path, response.content)
+            item = {
+                "source_index": source_index,
+                "source_url": source_url,
+                "name": attachment.get("name") or "未提供",
+                "role": attachment.get("kind") or "",
+                "status": "success",
+                "file_name": file_name,
+                "path": str(file_path),
+                "text": text,
+                "bytes": len(response.content),
+                "sha256": content_hash,
+                "duplicate": False,
+            }
+            hashes[content_hash] = item
+            saved_names.add(file_name)
+            downloaded.append(item)
+            source_results[source_url] = item
+        except Exception as error:
+            status, message = _classify_tower_download_error(error)
+            record_failure(source_index, attachment, status, message)
+
+    owned_pattern = re.compile(
+        r"tower-document-\d{3}\.(md|txt|xlsx|docx)$",
+        re.I,
+    )
+    for old_file in target_dir.iterdir():
+        if (
+            old_file.is_file()
+            and owned_pattern.fullmatch(old_file.name)
+            and old_file.name not in saved_names
+        ):
+            old_file.unlink()
+    _document_views(data, source_results)
+    for item in downloaded:
+        item.pop("text", None)
+    status = "success" if not failures else "partial"
+    return {
+        "status": status,
+        "output_dir": str(target_dir),
+        "source_count": len(documents),
+        "saved_count": len(hashes),
+        "files": downloaded,
+        "failures": failures,
+    }
+
+
 def tool_error(error: Exception) -> dict[str, str]:
     if isinstance(error, UnsafePathError):
         return {
@@ -700,7 +1000,9 @@ async def read_todo(url: str) -> dict[str, Any]:
     try:
         data = await load_todo_data(url)
         image_cache = await cache_tower_images(data, url)
-        cache_file = write_tower_raw(data, url, image_cache)
+        document_cache = await cache_tower_documents(data, url)
+        data["document_cache"] = document_cache
+        cache_file = write_tower_raw(data, url, image_cache, document_cache)
     except Exception as error:
         return tool_error(error)
     return tower_read_summary(data, cache_file, image_cache)
@@ -789,8 +1091,9 @@ async def add_comment(
     url: str,
     content: str,
     dry_run: bool = True,
+    files: list[str] | None = None,
 ) -> dict[str, Any]:
-    """向 Tower 发布 Markdown 评论；默认只预览，dry_run=false 才真正发布。"""
+    """向 Tower 发布 Markdown 评论，可选附上 md、txt、xlsx、docx。默认只预览。"""
     if not tower_cookie():
         return {
             "status": "missing_config",
@@ -803,6 +1106,13 @@ async def add_comment(
             "status": "invalid_input",
             "platform": "tower",
             "message": url_error,
+        }
+    comment_files, file_error = validate_comment_files(files)
+    if file_error:
+        return {
+            "status": "invalid_input",
+            "platform": "tower",
+            "message": file_error,
         }
     try:
         comment_html = text_to_comment_html(content)
@@ -827,6 +1137,12 @@ async def add_comment(
             "platform": "tower",
             "message": f"Tower 页面缺少评论参数: {', '.join(missing)}",
         }
+    if comment_files and not meta.get("upload_url"):
+        return {
+            "status": "api_error",
+            "platform": "tower",
+            "message": "Tower 页面缺少附件上传地址",
+        }
 
     if dry_run:
         # 预览是 preview 而不是 success：调用方走「先预览、等用户确认、再发布」
@@ -837,12 +1153,16 @@ async def add_comment(
             "task_title": title or "",
             "task_url": url,
             "comment_html": comment_html,
+            "files": [
+                {"name": path.name, "path": str(path)}
+                for path in comment_files
+            ],
             "message": "Tower 评论预览（未发布）；确认无误后将 dry_run 设为 false 才会真正发布",
         }
     try:
         # 走 submit_comment 而不是直接 post_comment：它会在 Cookie 过期时续期，
-        # 并重新抓一份与新 Cookie 配套的 CSRF 上下文。
-        result = await submit_comment(url, comment_html)
+        # 并重新抓一份与新 Cookie 配套的 CSRF 上下文。预览不上传。
+        result = await submit_comment(url, comment_html, comment_files)
     except Exception as error:
         return tool_error(error)
     return {
