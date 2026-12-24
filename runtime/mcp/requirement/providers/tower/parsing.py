@@ -847,3 +847,100 @@ def format_todo(data: dict) -> str:
         if not values:
             lines.append("- 无")
     return "\n".join(lines)
+
+
+DOCUMENT_URL_PATTERN = re.compile(r"^/teams/[^/]+/repository_documents/\d+/?$")
+
+
+def validate_tower_document_url(url: str) -> str | None:
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        return "请提供 Tower HTTPS 知识库文档链接"
+    if parsed.netloc.lower() not in {"tower.im", "www.tower.im"}:
+        return "请提供有效的 Tower 链接"
+    if not DOCUMENT_URL_PATTERN.match(parsed.path):
+        return "请提供有效的 Tower 知识库文档链接（格式如 https://tower.im/teams/<team>/repository_documents/<id>）"
+    return None
+
+
+def parse_document_page(html: str) -> dict[str, Any]:
+    """解析 Tower 知识库文档详情页：标题、类型、正文 Markdown、附件与上传地址。"""
+    soup = BeautifulSoup(html, "lxml")
+    title = ""
+    h1 = soup.select_one("h1")
+    if h1:
+        title = h1.get_text(" ", strip=True)
+    if not title and soup.title:
+        title = re.sub(r"\s*-\s*Tower\s*$", "", soup.title.get_text(" ", strip=True))
+
+    md_node = soup.select_one("tr-markdown-parser")
+    if md_node is not None:
+        category = "markdown"
+        content = str(md_node.get("content") or "")
+    else:
+        category = "html"
+        doc_el = soup.select_one(".document-content")
+        content = html_to_markdown(str(doc_el)).strip() if doc_el else ""
+
+    csrf_node = soup.select_one("meta[name='csrf-token']")
+    csrf_token = str(csrf_node.get("content") or "") if csrf_node else ""
+    upload_url = parse_upload_url(soup)
+    if not upload_url:
+        match = re.search(r'"uploadUrl"\s*:\s*"(/oss/teams/[^"]+)"', html)
+        if not match:
+            match = re.search(r"&quot;uploadUrl&quot;\s*:\s*&quot;(/oss/teams/[^&]+)&quot;", html)
+        if match:
+            upload_url = urljoin(TOWER_BASE, match.group(1))
+
+    attachments: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+    for link in soup.select("a[href*='attachments.tower.im/tower/']"):
+        href = str(link.get("href") or "").strip()
+        if not href or href in seen_urls:
+            continue
+        seen_urls.add(href)
+        attachments.append(
+            {
+                "name": link.get_text(" ", strip=True) or "",
+                "url": href,
+            }
+        )
+
+    return {
+        "title": title,
+        "category": category,
+        "content": content,
+        "csrf_token": csrf_token,
+        "upload_url": upload_url,
+        "attachments": attachments,
+    }
+
+
+def parse_document_edit_form(html: str) -> dict[str, str]:
+    """解析 Tower 知识库文档 `/edit` 页面表单字段。"""
+    soup = BeautifulSoup(html, "lxml")
+    csrf_node = soup.select_one("meta[name='csrf-token']")
+    csrf_token = str(csrf_node.get("content") or "") if csrf_node else ""
+
+    name_el = soup.select_one(
+        "textarea[name='tr_repository_document[name]'], input[name='tr_repository_document[name]']"
+    )
+    if name_el is None:
+        name = ""
+    elif name_el.name == "textarea":
+        name = name_el.get_text().strip()
+    else:
+        name = str(name_el.get("value") or "").strip()
+
+    content_el = soup.select_one("textarea[name='tr_repository_document[content]']")
+    content = content_el.get_text() if content_el is not None else ""
+
+    cat_el = soup.select_one("input[name='tr_repository_document[category]']")
+    category = str(cat_el.get("value") or "").strip() if cat_el is not None else "markdown"
+
+    return {
+        "csrf_token": csrf_token,
+        "name": name,
+        "content": content,
+        "category": category or "markdown",
+    }

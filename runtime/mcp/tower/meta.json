@@ -1,0 +1,5 @@
+{
+  "description": "轻量直连读写 Tower 任务、评论与知识库文档，支持编辑正文与插图，不写本地缓存。",
+  "authPlatforms": ["tower"],
+  "order": 15
+}

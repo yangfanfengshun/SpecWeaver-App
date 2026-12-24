@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 import hashlib
+from html import escape as html_escape
 import json
 from pathlib import Path
 import re
@@ -59,8 +60,11 @@ from requirement.providers.tower.parsing import (
     build_image_occurrences,
     text_to_comment_html,
     unique_attachments,
+    validate_tower_document_url,
     validate_tower_member_todo_url,
     validate_tower_todo_url,
+    parse_document_edit_form,
+    parse_document_page,
 )
 from requirement.providers.tower.auth import (
     TowerLoginError,
@@ -239,6 +243,96 @@ COMMENT_FILE_TYPES = {
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
+DESC_IMAGE_BYTES = 20 * 1024 * 1024
+DESC_IMAGE_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+DESC_IMAGE_SUFFIXES = set(DESC_IMAGE_TYPES)
+DESC_MODES = {"append", "replace"}
+_MARKDOWN_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\((<[^>]+>|[^)\r\n]+)\)")
+_WIN_ABS_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _is_remote_or_data_url(target: str) -> bool:
+    lowered = target.lower()
+    return (
+        lowered.startswith("http://")
+        or lowered.startswith("https://")
+        or lowered.startswith("//")
+        or lowered.startswith("data:")
+    )
+
+
+def _strip_optional_md_title(target: str) -> str:
+    cleaned = target.strip()
+    if cleaned.startswith("<") and cleaned.endswith(">"):
+        return cleaned[1:-1].strip()
+    # 兼容 Markdown 可选标题 `path "title"` 或 `path 'title'`
+    match = re.match(r'^(.+?)\s+(?:"[^"]*"|\'[^\']*\')$', cleaned)
+    if match:
+        return match.group(1).strip()
+    return cleaned
+
+
+def _extract_inline_local_images(markdown_text: str) -> tuple[str, list[dict[str, str]]]:
+    """提取 Markdown 中的本地图片引用，并用纯字母数字占位符替换（避免被 Markdown 语法改写）。"""
+    entries: list[dict[str, str]] = []
+
+    def replacer(match: re.Match[str]) -> str:
+        alt = match.group(1)
+        raw_target = _strip_optional_md_title(match.group(2))
+        if not raw_target or _is_remote_or_data_url(raw_target):
+            return match.group(0)
+        placeholder = f"TOWERINLINEIMGPLACEHOLDER{len(entries)}END"
+        entries.append(
+            {
+                "placeholder": placeholder,
+                "alt": alt,
+                "raw_path": raw_target,
+            }
+        )
+        return placeholder
+
+    return _MARKDOWN_IMAGE_RE.sub(replacer, markdown_text), entries
+
+
+def _validate_single_image_path(raw: str) -> tuple[Path | None, str | None]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None, "图片路径不能为空"
+    text = raw.strip()
+    path = Path(text).expanduser()
+    if not (path.is_absolute() or _WIN_ABS_PATH_RE.match(text)):
+        return None, f"图片路径必须是绝对路径: {raw}"
+    try:
+        ensure_no_symlink_components(path)
+    except UnsafePathError as error:
+        return None, str(error)
+    if not path.is_file():
+        return None, f"找不到图片: {path}"
+    if path.suffix.lower() not in DESC_IMAGE_SUFFIXES:
+        return None, f"只接受 png、jpg、jpeg、gif、webp 图片: {path.name}"
+    if path.stat().st_size > DESC_IMAGE_BYTES:
+        return None, f"图片超过 20MB: {path.name}"
+    return path, None
+
+
+def validate_desc_images(images: list[str] | None) -> tuple[list[Path], str | None]:
+    if not images:
+        return [], None
+    if isinstance(images, str) or not isinstance(images, list):
+        return [], "images 必须是本地图片路径列表"
+    paths: list[Path] = []
+    for raw in images:
+        path, error = _validate_single_image_path(raw)
+        if error:
+            return [], error
+        assert path is not None
+        paths.append(path)
+    return paths, None
 
 
 def validate_comment_files(files: list[str] | None) -> tuple[list[Path], str | None]:
@@ -275,11 +369,13 @@ def _trusted_tower_https(url: str) -> bool:
     )
 
 
-async def upload_comment_file(
+async def _upload_tower_attachment(
     meta: dict[str, str],
     path: Path,
     referer: str,
-) -> str:
+    content_type: str,
+) -> dict[str, str]:
+    """向 Tower OSS 表单上传本地文件（附件或图片），返回 `{"attach", "file_path"}`。"""
     upload_url = meta.get("upload_url") or ""
     if not upload_url or not _trusted_tower_https(upload_url):
         raise RuntimeError("Tower 页面缺少附件上传地址")
@@ -328,11 +424,7 @@ async def upload_comment_file(
         uploaded = await oss.post(
             oss_url,
             data=form,
-            files={"file": (
-                path.name,
-                body,
-                COMMENT_FILE_TYPES[path.suffix.lower()],
-            )},
+            files={"file": (path.name, body, content_type)},
         )
     if not 200 <= uploaded.status_code < 300:
         raise RuntimeError(f"Tower 附件上传失败: HTTP {uploaded.status_code}")
@@ -343,7 +435,41 @@ async def upload_comment_file(
     guid = str(result.get("attach") or "")
     if not result.get("success") or not guid:
         raise RuntimeError(f"Tower 附件上传失败: {path.name}")
-    return guid
+    return {
+        "attach": guid,
+        "file_path": str(result.get("file_path") or ""),
+    }
+
+
+async def upload_comment_file(
+    meta: dict[str, str],
+    path: Path,
+    referer: str,
+) -> str:
+    uploaded = await _upload_tower_attachment(
+        meta,
+        path,
+        referer,
+        COMMENT_FILE_TYPES[path.suffix.lower()],
+    )
+    return uploaded["attach"]
+
+
+async def upload_desc_image(
+    meta: dict[str, str],
+    path: Path,
+    referer: str,
+) -> str:
+    uploaded = await _upload_tower_attachment(
+        meta,
+        path,
+        referer,
+        DESC_IMAGE_TYPES[path.suffix.lower()],
+    )
+    file_path = uploaded["file_path"]
+    if not file_path or not _trusted_tower_https(file_path):
+        raise RuntimeError(f"Tower 图片上传未返回有效图片地址: {path.name}")
+    return file_path
 
 
 async def post_comment(
@@ -413,6 +539,158 @@ async def submit_comment(
         for path in files or []:
             guids.append(await upload_comment_file(meta, path, url))
         return await post_comment(meta, comment_html, url, ",".join(guids))
+
+    def raise_still_expired(error: BaseException | None) -> None:
+        raise TowerSessionError(
+            "auth_expired",
+            "Tower 自动续期后仍需要登录；"
+            + manual_cookie_hint("tower", "TOWER_COOKIE"),
+        ) from error
+
+    return await with_session(
+        operation,
+        get_token=tower_cookie,
+        refresh=lambda stale_fingerprint: refresh_tower_session(
+            urljoin(TOWER_BASE, url), stale_fingerprint
+        ),
+        is_expired_error=is_session_expired_error,
+        raise_still_expired=raise_still_expired,
+    )
+
+
+def parse_desc_context(html: str) -> tuple[dict[str, str], str, str]:
+    """解析编辑正文所需的 CSRF 元信息、任务标题与当前 `.desc-content` 原始 HTML。"""
+    meta, title = parse_comment_context(html)
+    soup = BeautifulSoup(html, "lxml")
+    desc_el = soup.select_one(".desc-content")
+    current_desc_html = desc_el.decode_contents() if desc_el else ""
+    return meta, title, current_desc_html
+
+
+async def fetch_desc_context(url: str) -> tuple[dict[str, str], str, str]:
+    """抓任务页并解析编辑正文上下文（单次，不含续期）。"""
+    response = await request_once(url)
+    if is_login_page(response):
+        raise TowerSessionError("auth_expired", "Tower 登录态已失效")
+    return await asyncio.to_thread(parse_desc_context, response.text)
+
+
+async def patch_todo_desc(
+    meta: dict[str, str],
+    desc_html: str,
+    referer: str,
+) -> httpx.Response:
+    """向 Tower 提交任务正文更新（POST + `_method=patch`）。"""
+    action = f"/projects/{meta['project_guid']}/todos/{meta['todo_guid']}/edit"
+    response = await (await get_client()).post(
+        urljoin(TOWER_BASE, action),
+        data={
+            "utf8": "✓",
+            "_method": "patch",
+            "todos_management[is_html]": "1",
+            "todos_management[desc]": desc_html,
+        },
+        headers={
+            **HEADERS,
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "X-CSRF-Token": meta["csrf_token"],
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": referer,
+            "Origin": TOWER_BASE,
+        },
+        follow_redirects=False,
+    )
+    if response.status_code in {401, 403} or response.is_redirect:
+        raise TowerSessionError("auth_expired", "Tower 登录态或 CSRF 校验已失效")
+    if not 200 <= response.status_code < 300:
+        message = BeautifulSoup(response.text, "html.parser").get_text(" ", strip=True)[:200]
+        raise RuntimeError(f"Tower 返回 {response.status_code}: {message or '未知错误'}")
+    return response
+
+
+def _figure_image_html(src: str, alt: str = "") -> str:
+    escaped_src = html_escape(src, quote=True)
+    if alt:
+        escaped_alt = html_escape(alt, quote=True)
+        return f'<figure class="image"><img src="{escaped_src}" alt="{escaped_alt}"/></figure>'
+    return f'<figure class="image"><img src="{escaped_src}"/></figure>'
+
+
+def _render_desc_html(
+    content_html: str,
+    inline_entries: list[dict[str, Any]],
+    append_images: list[Path],
+    url_by_path: dict[Path, str],
+) -> str:
+    rendered = content_html
+    for entry in inline_entries:
+        placeholder = entry["placeholder"]
+        path = entry["path"]
+        figure = _figure_image_html(url_by_path[path], entry["alt"])
+        # 若 mistune 把独占一行的占位符包成了 `<p>PLACEHOLDER</p>`，整段替换，避免 `<p><figure>` 非法嵌套。
+        p_wrapped = f"<p>{placeholder}</p>"
+        if p_wrapped in rendered:
+            rendered = rendered.replace(p_wrapped, figure, 1)
+        else:
+            rendered = rendered.replace(placeholder, figure, 1)
+    if append_images:
+        figures = "".join(_figure_image_html(url_by_path[path]) for path in append_images)
+        rendered = f"{rendered}{figures}"
+    return rendered
+
+
+def _count_html_images(html_fragment: str) -> int:
+    if not html_fragment:
+        return 0
+    return len(BeautifulSoup(html_fragment, "html.parser").find_all("img"))
+
+
+async def submit_desc_update(
+    url: str,
+    content_html: str,
+    mode: str,
+    inline_entries: list[dict[str, Any]],
+    append_images: list[Path],
+) -> httpx.Response:
+    """提交任务正文更新，Cookie 过期时自动续期并重抓 CSRF 与最新正文后重试一次。"""
+
+    async def operation(_token: str) -> httpx.Response:
+        meta, _title, current_desc_html = await fetch_desc_context(url)
+        missing = [
+            name for name in ("project_guid", "todo_guid", "csrf_token")
+            if not meta[name]
+        ]
+        if missing:
+            raise RuntimeError(f"Tower 页面缺少编辑参数: {', '.join(missing)}")
+
+        unique_paths: list[Path] = []
+        seen: set[Path] = set()
+        for entry in inline_entries:
+            path = entry["path"]
+            if path not in seen:
+                seen.add(path)
+                unique_paths.append(path)
+        for path in append_images:
+            if path not in seen:
+                seen.add(path)
+                unique_paths.append(path)
+
+        url_by_path: dict[Path, str] = {}
+        for path in unique_paths:
+            url_by_path[path] = await upload_desc_image(meta, path, url)
+
+        rendered_new = _render_desc_html(
+            content_html,
+            inline_entries,
+            append_images,
+            url_by_path,
+        )
+        final_html = (
+            f"{current_desc_html}{rendered_new}"
+            if mode == "append"
+            else rendered_new
+        )
+        return await patch_todo_desc(meta, final_html, url)
 
     def raise_still_expired(error: BaseException | None) -> None:
         raise TowerSessionError(
@@ -1172,4 +1450,583 @@ async def add_comment(
         "task_url": url,
         "http_status": result.status_code,
         "message": f"Tower 评论发布成功（HTTP {result.status_code}）",
+    }
+
+
+async def read_todo_inline(url: str) -> dict[str, Any]:
+    """直连读取 Tower 任务标题、正文、评论与子任务，不写任何本地缓存文件。"""
+    if not tower_cookie():
+        return {
+            "status": "missing_config",
+            "platform": "tower",
+            "message": "未设置 TOWER_COOKIE",
+        }
+    url_error = validate_tower_todo_url(url)
+    if url_error:
+        return {
+            "status": "invalid_input",
+            "platform": "tower",
+            "message": url_error,
+        }
+    try:
+        data = await load_todo_data(url)
+    except Exception as error:
+        return tool_error(error)
+    return {
+        "status": "success",
+        "platform": "tower",
+        "message": f"已读取任务：{data['title']}",
+        "task_title": data["title"],
+        "task_url": url,
+        "project_sections": data.get("project_sections", []),
+        "tags": data.get("tags", []),
+        "assignee": data.get("assignee", ""),
+        "due_date": data.get("due_date", ""),
+        "description": data.get("description", ""),
+        "comments": [
+            {
+                "id": c.get("id", ""),
+                "author": c.get("author", ""),
+                "time": c.get("time", ""),
+                "content": c.get("content", ""),
+                "images": c.get("images", []),
+            }
+            for c in data.get("comments", [])
+        ],
+        "subtasks": data.get("subtasks", []),
+        "images": data.get("images", []),
+        "attachments": data.get("attachments", []),
+    }
+
+
+async def update_desc(
+    url: str,
+    content: str,
+    mode: str = "append",
+    dry_run: bool = True,
+    images: list[str] | None = None,
+) -> dict[str, Any]:
+    """编辑 Tower 任务正文（Markdown，含插图），支持 append/replace，默认只预览。"""
+    if not tower_cookie():
+        return {
+            "status": "missing_config",
+            "platform": "tower",
+            "message": "未设置 TOWER_COOKIE",
+        }
+    url_error = validate_tower_todo_url(url)
+    if url_error:
+        return {
+            "status": "invalid_input",
+            "platform": "tower",
+            "message": url_error,
+        }
+    if mode not in DESC_MODES:
+        return {
+            "status": "invalid_input",
+            "platform": "tower",
+            "message": "mode 仅支持 append（末尾追加）或 replace（全量替换）",
+        }
+    if not isinstance(content, str):
+        return {
+            "status": "invalid_input",
+            "platform": "tower",
+            "message": "content 必须是字符串",
+        }
+    append_images, image_error = validate_desc_images(images)
+    if image_error:
+        return {
+            "status": "invalid_input",
+            "platform": "tower",
+            "message": image_error,
+        }
+
+    masked_markdown, raw_inline_entries = _extract_inline_local_images(content)
+    inline_entries: list[dict[str, Any]] = []
+    for entry in raw_inline_entries:
+        path, err = _validate_single_image_path(entry["raw_path"])
+        if err:
+            return {
+                "status": "invalid_input",
+                "platform": "tower",
+                "message": err,
+            }
+        assert path is not None
+        inline_entries.append({**entry, "path": path})
+
+    if not masked_markdown.strip() and not inline_entries and not append_images:
+        return {
+            "status": "invalid_input",
+            "platform": "tower",
+            "message": "正文内容与图片不能同时为空",
+        }
+
+    try:
+        content_html = (
+            text_to_comment_html(masked_markdown) if masked_markdown.strip() else ""
+        )
+        response = await request(url)
+    except Exception as error:
+        return tool_error(error)
+    if is_login_page(response):
+        return {
+            "status": "auth_expired",
+            "platform": "tower",
+            "message": "Tower Cookie 已过期，请在 SpecWeaver 设置页重新配置 Tower 后重试",
+        }
+
+    meta, title, current_desc_html = await asyncio.to_thread(
+        parse_desc_context, response.text
+    )
+    missing = [
+        name for name in ("project_guid", "todo_guid", "csrf_token")
+        if not meta[name]
+    ]
+    if missing:
+        return {
+            "status": "api_error",
+            "platform": "tower",
+            "message": f"Tower 页面缺少编辑参数: {', '.join(missing)}",
+        }
+    has_local_images = bool(inline_entries or append_images)
+    if has_local_images and not meta.get("upload_url"):
+        return {
+            "status": "api_error",
+            "platform": "tower",
+            "message": "Tower 页面缺少附件上传地址",
+        }
+
+    existing_image_count = _count_html_images(current_desc_html)
+    preview_url_by_path: dict[Path, str] = {}
+    for entry in inline_entries:
+        preview_url_by_path[entry["path"]] = f"local://{entry['path'].name}"
+    for path in append_images:
+        preview_url_by_path[path] = f"local://{path.name}"
+    preview_new_html = _render_desc_html(
+        content_html,
+        inline_entries,
+        append_images,
+        preview_url_by_path,
+    )
+    new_total_images = (
+        existing_image_count + _count_html_images(preview_new_html)
+        if mode == "append"
+        else _count_html_images(preview_new_html)
+    )
+    warnings: list[str] = []
+    if mode == "replace" and existing_image_count > 0 and new_total_images < existing_image_count:
+        warnings.append(
+            f"原正文含 {existing_image_count} 张图片，replace 后剩余 {new_total_images} 张，请确认是否会误删原图；如仅补充内容请改用 mode='append'"
+        )
+
+    image_summary = [
+        {"name": entry["path"].name, "path": str(entry["path"]), "source": "inline"}
+        for entry in inline_entries
+    ] + [
+        {"name": path.name, "path": str(path), "source": "append"}
+        for path in append_images
+    ]
+
+    if dry_run:
+        return {
+            "status": "preview",
+            "platform": "tower",
+            "task_title": title or "",
+            "task_url": url,
+            "mode": mode,
+            "desc_html_preview": preview_new_html,
+            "existing_image_count": existing_image_count,
+            "resulting_image_count": new_total_images,
+            "images": image_summary,
+            "warnings": warnings,
+            "message": "Tower 正文编辑预览（未提交）；请向用户展示预览并确认无误后，将 dry_run 设为 false 才会真正提交",
+        }
+
+    try:
+        result = await submit_desc_update(
+            url,
+            content_html,
+            mode,
+            inline_entries,
+            append_images,
+        )
+    except Exception as error:
+        return tool_error(error)
+    return {
+        "status": "success",
+        "platform": "tower",
+        "task_title": title or "",
+        "task_url": url,
+        "mode": mode,
+        "uploaded_images": len({item["path"] for item in image_summary}),
+        "http_status": result.status_code,
+        "message": f"Tower 任务正文更新成功（HTTP {result.status_code}）",
+    }
+
+
+def _canonical_document_url(url: str) -> str:
+    parsed = urlparse(url)
+    path = parsed.path.rstrip("/")
+    return f"https://{parsed.netloc}{path}"
+
+
+async def read_document(url: str) -> dict[str, Any]:
+    """直连读取 Tower 知识库文档标题、正文（Markdown）与附件，不写本地缓存。"""
+    if not tower_cookie():
+        return {
+            "status": "missing_config",
+            "platform": "tower",
+            "message": "未设置 TOWER_COOKIE",
+        }
+    url_error = validate_tower_document_url(url)
+    if url_error:
+        return {
+            "status": "invalid_input",
+            "platform": "tower",
+            "message": url_error,
+        }
+    doc_url = _canonical_document_url(url)
+    try:
+        response = await request(doc_url)
+    except Exception as error:
+        return tool_error(error)
+    if is_login_page(response):
+        return {
+            "status": "auth_expired",
+            "platform": "tower",
+            "message": "Tower Cookie 已过期，请在 SpecWeaver 设置页重新配置 Tower 后重试",
+        }
+    parsed = await asyncio.to_thread(parse_document_page, response.text)
+    return {
+        "status": "success",
+        "platform": "tower",
+        "message": f"已读取知识库文档：{parsed['title']}",
+        "document_title": parsed["title"],
+        "document_url": doc_url,
+        "category": parsed["category"],
+        "content": parsed["content"],
+        "attachments": parsed["attachments"],
+    }
+
+
+def _render_markdown_with_images(
+    masked_markdown: str,
+    inline_entries: list[dict[str, Any]],
+    append_images: list[Path],
+    url_by_path: dict[Path, str],
+) -> str:
+    rendered = masked_markdown
+    for entry in inline_entries:
+        alt = entry["alt"] or entry["path"].stem
+        rendered = rendered.replace(
+            entry["placeholder"],
+            f"![{alt}]({url_by_path[entry['path']]})",
+            1,
+        )
+    if append_images:
+        extra = "\n\n".join(
+            f"![{path.stem}]({url_by_path[path]})" for path in append_images
+        )
+        rendered = f"{rendered.rstrip()}\n\n{extra}" if rendered.strip() else extra
+    return rendered
+
+
+async def fetch_document_edit_context(url: str) -> tuple[dict[str, str], str]:
+    """抓知识库文档详情页（取 upload_url）与 `/edit` 页（取表单字段与 CSRF）。"""
+    doc_url = _canonical_document_url(url)
+    doc_resp = await request_once(doc_url)
+    if is_login_page(doc_resp):
+        raise TowerSessionError("auth_expired", "Tower 登录态已失效")
+    page_info = await asyncio.to_thread(parse_document_page, doc_resp.text)
+
+    edit_resp = await request_once(f"{doc_url}/edit")
+    if is_login_page(edit_resp):
+        raise TowerSessionError("auth_expired", "Tower 登录态已失效")
+    form = await asyncio.to_thread(parse_document_edit_form, edit_resp.text)
+    return form, page_info["upload_url"]
+
+
+async def patch_document(
+    doc_url: str,
+    csrf_token: str,
+    name: str,
+    content: str,
+    category: str,
+) -> httpx.Response:
+    """向 Tower 提交知识库文档更新（POST + `_method=patch`）。"""
+    response = await (await get_client()).post(
+        doc_url,
+        data={
+            "utf8": "✓",
+            "_method": "patch",
+            "tr_repository_document[name]": name,
+            "tr_repository_document[content]": content,
+            "tr_repository_document[category]": category,
+        },
+        headers={
+            **HEADERS,
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "X-CSRF-Token": csrf_token,
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": f"{doc_url}/edit",
+            "Origin": TOWER_BASE,
+        },
+        follow_redirects=False,
+    )
+    if response.status_code in {401, 403} or response.is_redirect:
+        raise TowerSessionError("auth_expired", "Tower 登录态或 CSRF 校验已失效")
+    if not 200 <= response.status_code < 300:
+        message = BeautifulSoup(response.text, "html.parser").get_text(" ", strip=True)[:200]
+        raise RuntimeError(f"Tower 返回 {response.status_code}: {message or '未知错误'}")
+    return response
+
+
+async def submit_document_update(
+    doc_url: str,
+    masked_markdown: str,
+    mode: str,
+    inline_entries: list[dict[str, Any]],
+    append_images: list[Path],
+) -> httpx.Response:
+    """提交知识库文档更新，Cookie 过期时自动续期并重抓表单与最新正文后重试一次。"""
+
+    async def operation(_token: str) -> httpx.Response:
+        form, upload_url = await fetch_document_edit_context(doc_url)
+        if not form["csrf_token"] or not form["name"]:
+            raise RuntimeError("Tower 知识库编辑页缺少 csrf_token 或文档标题")
+
+        unique_paths: list[Path] = []
+        seen: set[Path] = set()
+        for entry in inline_entries:
+            path = entry["path"]
+            if path not in seen:
+                seen.add(path)
+                unique_paths.append(path)
+        for path in append_images:
+            if path not in seen:
+                seen.add(path)
+                unique_paths.append(path)
+
+        url_by_path: dict[Path, str] = {}
+        if unique_paths:
+            meta = {"csrf_token": form["csrf_token"], "upload_url": upload_url}
+            for path in unique_paths:
+                url_by_path[path] = await upload_desc_image(meta, path, doc_url)
+
+        category = form["category"]
+        if category == "markdown":
+            rendered_new = _render_markdown_with_images(
+                masked_markdown,
+                inline_entries,
+                append_images,
+                url_by_path,
+            )
+            final_content = (
+                f"{form['content'].rstrip()}\n\n{rendered_new}"
+                if mode == "append" and form["content"].strip()
+                else rendered_new
+            )
+        else:
+            content_html = (
+                text_to_comment_html(masked_markdown) if masked_markdown.strip() else ""
+            )
+            rendered_new = _render_desc_html(
+                content_html,
+                inline_entries,
+                append_images,
+                url_by_path,
+            )
+            final_content = (
+                f"{form['content']}{rendered_new}"
+                if mode == "append"
+                else rendered_new
+            )
+
+        return await patch_document(
+            doc_url,
+            form["csrf_token"],
+            form["name"],
+            final_content,
+            category,
+        )
+
+    def raise_still_expired(error: BaseException | None) -> None:
+        raise TowerSessionError(
+            "auth_expired",
+            "Tower 自动续期后仍需要登录；"
+            + manual_cookie_hint("tower", "TOWER_COOKIE"),
+        ) from error
+
+    return await with_session(
+        operation,
+        get_token=tower_cookie,
+        refresh=lambda stale_fingerprint: refresh_tower_session(
+            doc_url, stale_fingerprint
+        ),
+        is_expired_error=is_session_expired_error,
+        raise_still_expired=raise_still_expired,
+    )
+
+
+async def update_document(
+    url: str,
+    content: str,
+    mode: str = "append",
+    dry_run: bool = True,
+    images: list[str] | None = None,
+) -> dict[str, Any]:
+    """编辑 Tower 知识库文档正文（含插图），支持 append/replace，默认只预览。"""
+    if not tower_cookie():
+        return {
+            "status": "missing_config",
+            "platform": "tower",
+            "message": "未设置 TOWER_COOKIE",
+        }
+    url_error = validate_tower_document_url(url)
+    if url_error:
+        return {
+            "status": "invalid_input",
+            "platform": "tower",
+            "message": url_error,
+        }
+    if mode not in DESC_MODES:
+        return {
+            "status": "invalid_input",
+            "platform": "tower",
+            "message": "mode 仅支持 append（末尾追加）或 replace（全量替换）",
+        }
+    if not isinstance(content, str):
+        return {
+            "status": "invalid_input",
+            "platform": "tower",
+            "message": "content 必须是字符串",
+        }
+    append_images, image_error = validate_desc_images(images)
+    if image_error:
+        return {
+            "status": "invalid_input",
+            "platform": "tower",
+            "message": image_error,
+        }
+
+    masked_markdown, raw_inline_entries = _extract_inline_local_images(content)
+    inline_entries: list[dict[str, Any]] = []
+    for entry in raw_inline_entries:
+        path, err = _validate_single_image_path(entry["raw_path"])
+        if err:
+            return {
+                "status": "invalid_input",
+                "platform": "tower",
+                "message": err,
+            }
+        assert path is not None
+        inline_entries.append({**entry, "path": path})
+
+    if not masked_markdown.strip() and not inline_entries and not append_images:
+        return {
+            "status": "invalid_input",
+            "platform": "tower",
+            "message": "正文内容与图片不能同时为空",
+        }
+
+    doc_url = _canonical_document_url(url)
+    try:
+        doc_resp = await request(doc_url)
+        if is_login_page(doc_resp):
+            return {
+                "status": "auth_expired",
+                "platform": "tower",
+                "message": "Tower Cookie 已过期，请在 SpecWeaver 设置页重新配置 Tower 后重试",
+            }
+        page_info = await asyncio.to_thread(parse_document_page, doc_resp.text)
+        edit_resp = await request(f"{doc_url}/edit")
+        if is_login_page(edit_resp):
+            return {
+                "status": "auth_expired",
+                "platform": "tower",
+                "message": "Tower Cookie 已过期，请在 SpecWeaver 设置页重新配置 Tower 后重试",
+            }
+        form = await asyncio.to_thread(parse_document_edit_form, edit_resp.text)
+    except Exception as error:
+        return tool_error(error)
+
+    if not form["csrf_token"] or not form["name"]:
+        return {
+            "status": "api_error",
+            "platform": "tower",
+            "message": "Tower 知识库编辑页缺少 csrf_token 或文档标题",
+        }
+    has_local_images = bool(inline_entries or append_images)
+    if has_local_images and not page_info.get("upload_url"):
+        return {
+            "status": "api_error",
+            "platform": "tower",
+            "message": "Tower 知识库页面缺少附件上传地址",
+        }
+
+    preview_url_by_path: dict[Path, str] = {}
+    for entry in inline_entries:
+        preview_url_by_path[entry["path"]] = f"local://{entry['path'].name}"
+    for path in append_images:
+        preview_url_by_path[path] = f"local://{path.name}"
+
+    category = form["category"]
+    if category == "markdown":
+        preview_content = _render_markdown_with_images(
+            masked_markdown,
+            inline_entries,
+            append_images,
+            preview_url_by_path,
+        )
+    else:
+        content_html = (
+            text_to_comment_html(masked_markdown) if masked_markdown.strip() else ""
+        )
+        preview_content = _render_desc_html(
+            content_html,
+            inline_entries,
+            append_images,
+            preview_url_by_path,
+        )
+
+    image_summary = [
+        {"name": entry["path"].name, "path": str(entry["path"]), "source": "inline"}
+        for entry in inline_entries
+    ] + [
+        {"name": path.name, "path": str(path), "source": "append"}
+        for path in append_images
+    ]
+
+    if dry_run:
+        return {
+            "status": "preview",
+            "platform": "tower",
+            "document_title": form["name"],
+            "document_url": doc_url,
+            "category": category,
+            "mode": mode,
+            "content_preview": preview_content,
+            "images": image_summary,
+            "message": "Tower 知识库文档编辑预览（未提交）；请向用户展示预览并确认无误后，将 dry_run 设为 false 才会真正提交",
+        }
+
+    try:
+        result = await submit_document_update(
+            doc_url,
+            masked_markdown,
+            mode,
+            inline_entries,
+            append_images,
+        )
+    except Exception as error:
+        return tool_error(error)
+    return {
+        "status": "success",
+        "platform": "tower",
+        "document_title": form["name"],
+        "document_url": doc_url,
+        "category": category,
+        "mode": mode,
+        "uploaded_images": len({item["path"] for item in image_summary}),
+        "http_status": result.status_code,
+        "message": f"Tower 知识库文档更新成功（HTTP {result.status_code}）",
     }

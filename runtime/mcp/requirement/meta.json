@@ -1,5 +1,5 @@
 {
   "order": 10,
-  "description": "读取需求任务与评论，并在此基础上收集设计稿、API 文档来源，生成需求文档。",
+  "description": "一站式整合需求：读取 Tower 任务与评论，自动收集设计稿与 API 文档，汇总生成需求文档。",
   "authPlatforms": ["tower"]
 }

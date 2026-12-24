@@ -33,8 +33,12 @@ from requirement.providers.tower.client import (  # noqa: E402
     download_images,
     list_member_todos,
     load_todo_data,
+    read_document,
     read_todo,
+    read_todo_inline,
     tower_cookie,
+    update_desc,
+    update_document,
 )
 from requirement.providers.tower.parsing import (  # noqa: E402
     format_todo,
